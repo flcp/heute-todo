@@ -51,8 +51,9 @@ type Model struct {
 
 	styles Styles // active theme's rendered styles
 
-	undo    undoState      // undo/redo history of the todo list
-	history []historyEntry // recent actions for this session, newest first
+	undo     undoState      // undo/redo history of the todo list
+	history  []historyEntry // recent actions for this session, newest first
+	autosave autosaveState
 
 	err error // last autosave error, shown in the footer
 }
@@ -368,5 +369,5 @@ func (m Model) displayIndexOf(sourceIdx int) int {
 
 // Init implements tea.Model.
 func (m Model) Init() tea.Cmd {
-	return nil
+	return m.autosaveTickCmd()
 }

@@ -6,16 +6,32 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/flcp/heute-todo/internal/config"
-	"github.com/flcp/heute-todo/internal/store"
 	"github.com/flcp/heute-todo/internal/todotxt"
 )
 
 // Update implements tea.Model.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m.autosave.forceQuit {
+		return m, nil
+	}
+	if key, ok := msg.(tea.KeyMsg); ok {
+		if key.Type == tea.KeyCtrlC && m.autosave.quitAttempted {
+			m.autosave.forceQuit = true
+			return m, tea.Quit
+		}
+		if !m.autosave.quitting {
+			m.autosave.quitAttempted = false
+		}
+	}
 	switch msg := msg.(type) {
 	case savedMsg:
-		m.err = msg.err
-		return m, nil
+		return m.updateSaved(msg)
+	case autosaveTickMsg:
+		save := m.startSave()
+		return m, tea.Batch(save, m.autosaveTickCmd())
+	case quitRequestedMsg:
+		cmd := m.requestQuit()
+		return m, cmd
 	case configSavedMsg:
 		if msg.err != nil {
 			m.err = msg.err
@@ -24,6 +40,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		return m, nil
+	}
+	if m.autosave.quitting {
 		return m, nil
 	}
 	switch m.mode {
@@ -51,16 +70,19 @@ func (m Model) updateNormalMode(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	switch key.String() {
 	case "ctrl+c", "q":
-		return m, tea.Quit
+		cmd := m.requestQuit()
+		return m, cmd
 	case "/":
 		return m, m.enterSearchMode()
 	case "esc":
 		m.clearSearch()
 		return m, nil
 	case "u":
-		return m, m.undoChange()
+		m.undoChange()
+		return m, nil
 	case "ctrl+r":
-		return m, m.redoChange()
+		m.redoChange()
+		return m, nil
 	case "j", "down":
 		m.moveCursorRelative(1)
 	case "k", "up":
@@ -105,25 +127,25 @@ func (m Model) updateNormalMode(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.visibleCount() == 0 {
 			return m, nil
 		}
-		cmd := m.toggleDone()
-		return m, cmd
+		m.toggleDone()
+		return m, nil
 	case "J":
 		if m.visibleCount() > 0 && m.sort == sortFree {
-			cmd := m.moveSelected(1)
-			return m, cmd
+			m.moveSelected(1)
+			return m, nil
 		}
 		if m.visibleCount() > 0 && m.sort == sortPriority {
-			cmd := m.adjustPriority(1)
-			return m, cmd
+			m.adjustPriority(1)
+			return m, nil
 		}
 	case "K":
 		if m.visibleCount() > 0 && m.sort == sortFree {
-			cmd := m.moveSelected(-1)
-			return m, cmd
+			m.moveSelected(-1)
+			return m, nil
 		}
 		if m.visibleCount() > 0 && m.sort == sortPriority {
-			cmd := m.adjustPriority(-1)
-			return m, cmd
+			m.adjustPriority(-1)
+			return m, nil
 		}
 	case "d":
 		if m.visibleCount() > 0 {
@@ -146,8 +168,8 @@ func (m Model) updateNormalMode(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.visibleCount() == 0 {
 			return m, nil
 		}
-		cmd := m.setPriority(digitToPriority(int(key.String()[0] - '0')))
-		return m, cmd
+		m.setPriority(digitToPriority(int(key.String()[0] - '0')))
+		return m, nil
 	}
 	return m, nil
 }
@@ -156,13 +178,11 @@ func (m Model) updateInsertMode(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if key, ok := msg.(tea.KeyMsg); ok {
 		switch key.Type {
 		case tea.KeyCtrlC:
-			return m, tea.Quit
+			cmd := m.requestQuit()
+			return m, cmd
 		case tea.KeyEnter:
-			changed := m.commit()
+			m.commit()
 			m.exitInsert()
-			if changed {
-				return m, m.saveCmd()
-			}
 			return m, nil
 		case tea.KeyEsc:
 			m.exitInsert()
@@ -199,10 +219,11 @@ func (m Model) updateDeletePending(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	switch key.String() {
 	case "d":
-		cmd := m.deleteSelected()
-		return m, cmd
+		m.deleteSelected()
+		return m, nil
 	case "ctrl+c":
-		return m, tea.Quit
+		cmd := m.requestQuit()
+		return m, cmd
 	default:
 		m.normalState.pendingDelete = false
 		return m, nil
@@ -225,7 +246,8 @@ func (m Model) updateSearchMode(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if key, ok := msg.(tea.KeyMsg); ok {
 		switch key.Type {
 		case tea.KeyCtrlC:
-			return m, tea.Quit
+			cmd := m.requestQuit()
+			return m, cmd
 		case tea.KeyEnter:
 			m.search.typing = false
 			m.search.input.Blur()
@@ -270,7 +292,8 @@ func (m Model) updateFilterMode(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	switch key.String() {
 	case "ctrl+c", "q":
-		return m, tea.Quit
+		cmd := m.requestQuit()
+		return m, cmd
 	case "esc":
 		m.filter.focus = focusList
 	case "tab":
@@ -454,25 +477,24 @@ func (m *Model) moveCursorRelative(delta int) {
 }
 
 // moveSelected swaps the selected todo with its visible neighbor in direction
-// delta (+1 = down, -1 = up), keeping the cursor on the moved item, and
-// persists. Cursor positions are display positions, so they are mapped back to
+// delta (+1 = down, -1 = up), keeping the cursor on the moved item and marking
+// todos for autosave. Cursor positions are display positions, so they map back to
 // source indices to skip over any filtered-out todos.
-func (m *Model) moveSelected(delta int) tea.Cmd {
+func (m *Model) moveSelected(delta int) {
 	indices := m.displayIndices()
 	from := m.normalState.cursorPosition
 	to := from + delta
 	if from < 0 || from >= len(indices) || to < 0 || to >= len(indices) {
-		return nil
+		return
 	}
 	i, j := indices[from], indices[to]
 	if m.todos[i].String() == m.todos[j].String() {
 		m.normalState.cursorPosition = to
-		return nil
+		return
 	}
 	m.recordUndo([]historyEntry{newHistoryEntry("Edit", m.todos[i], "Order")})
 	m.todos[i], m.todos[j] = m.todos[j], m.todos[i]
 	m.normalState.cursorPosition = to
-	return m.saveCmd()
 }
 
 // enterAddMode switches to insert mode to add a new todo, placed below the
@@ -519,32 +541,32 @@ func (m *Model) enterEditModeAtTitleEnd() tea.Cmd {
 }
 
 // setPriority sets the priority letter of the selected todo, keeps the cursor on
-// it after any re-sort, and persists.
-func (m *Model) setPriority(p byte) tea.Cmd {
+// it after any re-sort, and marks todos for autosave.
+func (m *Model) setPriority(p byte) {
 	i := m.cursorSourceIndex()
 	if m.todos[i].Priority == p {
-		return nil
+		return
 	}
 	m.recordUndo([]historyEntry{newHistoryEntry("Edit", m.todos[i], "Priority")})
 	m.todos[i].Priority = p
 	m.normalState.cursorPosition = m.displayIndexOf(i)
-	return m.saveCmd()
 }
 
 // adjustPriority nudges the selected todo's displayed priority digit by delta
-// (clamped to 0–9), keeps the cursor on it after any re-sort, and persists. A
-// higher digit means lower priority (digit 0 / letter A is highest), so J (down)
+// (clamped to 0–9), keeps the cursor on it after any re-sort, and marks it for
+// autosave. A higher digit means lower priority (digit 0 / letter A is highest), so J (down)
 // uses delta +1 and K (up) uses delta -1. An unprioritized todo becomes digit 0
 // when nudged down the list (delta > 0) and stays unprioritized when nudged up.
-func (m *Model) adjustPriority(delta int) tea.Cmd {
+func (m *Model) adjustPriority(delta int) {
 	i := m.cursorSourceIndex()
 	t := m.todos[i]
 	hasPriority := t.Priority >= 'A' && t.Priority <= 'Z'
 	if !hasPriority {
 		if delta <= 0 {
-			return nil
+			return
 		}
-		return m.setPriority(digitToPriority(0))
+		m.setPriority(digitToPriority(0))
+		return
 	}
 	digit := priorityToDigit(t.Priority) + delta
 	if digit < 0 {
@@ -553,22 +575,21 @@ func (m *Model) adjustPriority(delta int) tea.Cmd {
 	if digit > 9 {
 		digit = 9
 	}
-	return m.setPriority(digitToPriority(digit))
+	m.setPriority(digitToPriority(digit))
 }
 
 // toggleDone flips the done state of the selected todo (stamping or clearing the
-// completion date) and persists the change.
-func (m *Model) toggleDone() tea.Cmd {
+// completion date) and marks it for autosave.
+func (m *Model) toggleDone() {
 	i := m.cursorSourceIndex()
 	m.recordUndo([]historyEntry{newHistoryEntry("Edit", m.todos[i], "Status")})
 	m.todos[i] = m.todos[i].Toggled(time.Now())
 	m.normalState.cursorPosition = m.displayIndexOf(i)
-	return m.saveCmd()
 }
 
 // deleteSelected removes the todo under the cursor, clamps the cursor to the new
-// bounds, and persists the change.
-func (m *Model) deleteSelected() tea.Cmd {
+// bounds, and marks todos for autosave.
+func (m *Model) deleteSelected() {
 	m.normalState.pendingDelete = false
 	i := m.cursorSourceIndex()
 	m.recordUndo([]historyEntry{newHistoryEntry("Delete", m.todos[i], "")})
@@ -579,18 +600,17 @@ func (m *Model) deleteSelected() tea.Cmd {
 	if m.normalState.cursorPosition < 0 {
 		m.normalState.cursorPosition = 0
 	}
-	return m.saveCmd()
 }
 
-// commit applies the input text as a new or edited todo and reports whether
-// anything changed. Blank input and unchanged edits are ignored.
-func (m *Model) commit() bool {
+// commit applies the input text as a new or edited todo. Blank input and
+// unchanged edits are ignored.
+func (m *Model) commit() {
 	// Drop an unfilled scaffold (e.g. a trailing "due:") left on the current
 	// field so it never persists.
 	value := stripEmptyField(m.editState.input.Value(), m.editState.field)
 	newTodo, ok := todotxt.Parse(value)
 	if !ok {
-		return false
+		return
 	}
 
 	var index int
@@ -611,18 +631,17 @@ func (m *Model) commit() bool {
 		copy(m.todos[index+1:], m.todos[index:])
 	} else {
 		if m.visibleCount() == 0 {
-			return false
+			return
 		}
 		index = m.cursorSourceIndex()
 		if m.todos[index].String() == newTodo.String() {
-			return false
+			return
 		}
 		m.recordUndo(editHistory(m.todos[index], newTodo))
 	}
 
 	m.todos[index] = newTodo
 	m.normalState.cursorPosition = m.displayIndexOf(index)
-	return true
 }
 
 // exitInsert returns to normal mode and clears the input.
@@ -648,39 +667,40 @@ func (m *Model) recordUndo(entries []historyEntry) {
 	m.undo.undoStack = append(m.undo.undoStack, undoSnapshot{m.snapshotTodos(), entries})
 	m.undo.redoStack = nil
 	m.recordHistory(entries, "")
+	m.autosave.dirty = true
 }
 
 // undoChange restores the most recent pre-change state, moving the current state
 // onto the redo stack so it can be reapplied. It is a no-op when there is
 // nothing to undo.
-func (m *Model) undoChange() tea.Cmd {
+func (m *Model) undoChange() {
 	last := len(m.undo.undoStack) - 1
 	if last < 0 {
-		return nil
+		return
 	}
 	snapshot := m.undo.undoStack[last]
 	m.undo.redoStack = append(m.undo.redoStack, undoSnapshot{m.snapshotTodos(), snapshot.entries})
 	m.todos = snapshot.todos
 	m.undo.undoStack = m.undo.undoStack[:last]
 	m.recordHistory(snapshot.entries, "Undo ")
+	m.autosave.dirty = true
 	m.clampCursor()
-	return m.saveCmd()
 }
 
 // redoChange reapplies the most recently undone state, moving the current state
 // back onto the undo stack. It is a no-op when there is nothing to redo.
-func (m *Model) redoChange() tea.Cmd {
+func (m *Model) redoChange() {
 	last := len(m.undo.redoStack) - 1
 	if last < 0 {
-		return nil
+		return
 	}
 	snapshot := m.undo.redoStack[last]
 	m.undo.undoStack = append(m.undo.undoStack, undoSnapshot{m.snapshotTodos(), snapshot.entries})
 	m.todos = snapshot.todos
 	m.undo.redoStack = m.undo.redoStack[:last]
 	m.recordHistory(snapshot.entries, "Redo ")
+	m.autosave.dirty = true
 	m.clampCursor()
-	return m.saveCmd()
 }
 
 // clampCursor keeps the list cursor within the visible todo bounds after the
@@ -691,20 +711,6 @@ func (m *Model) clampCursor() {
 	}
 	if m.normalState.cursorPosition < 0 {
 		m.normalState.cursorPosition = 0
-	}
-}
-
-// savedMsg reports the result of an autosave.
-type savedMsg struct{ err error }
-
-// saveCmd persists the current todos to disk. It snapshots the slice so the
-// write runs safely off the update loop.
-func (m Model) saveCmd() tea.Cmd {
-	path := m.path
-	snapshot := make([]todotxt.Todo, len(m.todos))
-	copy(snapshot, m.todos)
-	return func() tea.Msg {
-		return savedMsg{err: store.Save(path, snapshot)}
 	}
 }
 

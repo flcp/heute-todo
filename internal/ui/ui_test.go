@@ -19,7 +19,12 @@ func testModel(n int) Model {
 	for i := range todos {
 		todos[i] = todotxt.Todo{Description: string(rune('a' + i))}
 	}
-	return Model{todos: todos, editState: editState{input: newInput()}, search: searchState{input: newSearchInput()}}
+	return Model{
+		todos:     todos,
+		editState: editState{input: newInput()},
+		search:    searchState{input: newSearchInput()},
+		autosave:  autosaveState{tick: testAutosaveTick},
+	}
 }
 
 func key(s string) tea.KeyMsg {
@@ -182,7 +187,7 @@ func TestBlankInsertIgnored(t *testing.T) {
 	}
 }
 
-func TestAutosaveWritesFileOnAdd(t *testing.T) {
+func TestAutosaveWritesAddedTodoOnTick(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "todo.txt")
 	m := testModel(0)
 	m.path = path
@@ -190,15 +195,12 @@ func TestAutosaveWritesFileOnAdd(t *testing.T) {
 	m = step(m, key("o"))
 	m = step(m, key("write the report"))
 
-	_, cmd := m.Update(enter())
-	if cmd == nil {
-		t.Fatal("expected a save command after commit")
+	next, cmd := m.Update(enter())
+	m = next.(Model)
+	if cmd != nil || !m.autosave.dirty {
+		t.Fatal("commit should leave the added todo pending until the next tick")
 	}
-	msg := cmd()
-	saved, ok := msg.(savedMsg)
-	if !ok {
-		t.Fatalf("expected savedMsg, got %T", msg)
-	}
+	m, saved := saveOnTick(t, m)
 	if saved.err != nil {
 		t.Fatalf("save failed: %v", saved.err)
 	}
@@ -261,8 +263,8 @@ func TestToggleDoneMarksAndUnmarks(t *testing.T) {
 
 	next, cmd := m.Update(key(" "))
 	m = next.(Model)
-	if cmd == nil {
-		t.Fatal("toggling should trigger an autosave")
+	if cmd != nil || !m.autosave.dirty {
+		t.Fatal("toggling should mark todos for the next autosave")
 	}
 	if !m.todos[0].Done || m.todos[0].CompletedAt == nil {
 		t.Fatalf("space should mark done with a completion date: %+v", m.todos[0])
@@ -287,8 +289,8 @@ func TestDeleteWithDDRemovesSelected(t *testing.T) {
 
 	next, cmd := m.Update(key("d"))
 	m = next.(Model)
-	if cmd == nil {
-		t.Fatal("confirming delete should trigger an autosave")
+	if cmd != nil || !m.autosave.dirty {
+		t.Fatal("confirming delete should mark todos for the next autosave")
 	}
 	if m.normalState.pendingDelete {
 		t.Fatal("pending delete should clear after confirm")
@@ -503,7 +505,12 @@ func filterModel(lines ...string) Model {
 	for i, l := range lines {
 		todos[i], _ = todotxt.Parse(l)
 	}
-	return Model{todos: todos, editState: editState{input: newInput()}, search: searchState{input: newSearchInput()}}
+	return Model{
+		todos:     todos,
+		editState: editState{input: newInput()},
+		search:    searchState{input: newSearchInput()},
+		autosave:  autosaveState{tick: testAutosaveTick},
+	}
 }
 
 func TestFilterDeselectProjectHidesMatching(t *testing.T) {
@@ -649,8 +656,8 @@ func TestDigitKeySetsPriority(t *testing.T) {
 	m := filterModel("write the report")
 	next, cmd := m.Update(key("0"))
 	m = next.(Model)
-	if cmd == nil {
-		t.Fatal("setting priority should trigger an autosave")
+	if cmd != nil || !m.autosave.dirty {
+		t.Fatal("setting priority should mark todos for the next autosave")
 	}
 	if m.todos[0].Priority != 'B' {
 		t.Fatalf("priority = %q, want 'B' (middle of digit 0's window)", m.todos[0].Priority)
@@ -672,8 +679,8 @@ func TestShiftJKAdjustsPriorityInPrioritySort(t *testing.T) {
 	// J moves the item down the list -> lower priority -> digit goes up: 2 -> 3.
 	next, cmd := m.Update(key("J"))
 	m = next.(Model)
-	if cmd == nil {
-		t.Fatal("adjusting priority should trigger an autosave")
+	if cmd != nil || !m.autosave.dirty {
+		t.Fatal("adjusting priority should mark todos for the next autosave")
 	}
 	if got := priorityToDigit(m.todos[0].Priority); got != 3 {
 		t.Fatalf("after J digit = %d, want 3", got)
@@ -882,8 +889,8 @@ func TestUndoRestoresStateBeforeDelete(t *testing.T) {
 
 	next, cmd := m.Update(key("u"))
 	m = next.(Model)
-	if cmd == nil {
-		t.Fatal("undo should trigger an autosave")
+	if cmd != nil || !m.autosave.dirty {
+		t.Fatal("undo should mark todos for the next autosave")
 	}
 	if got := descriptions(m.todos); len(got) != 3 || got[0] != "a" {
 		t.Fatalf("after undo, todos = %v, want [a b c]", got)
@@ -923,8 +930,8 @@ func TestRedoReappliesUndoneChange(t *testing.T) {
 
 	next, cmd := m.Update(ctrlR()) // redo -> [b]
 	m = next.(Model)
-	if cmd == nil {
-		t.Fatal("redo should trigger an autosave")
+	if cmd != nil || !m.autosave.dirty {
+		t.Fatal("redo should mark todos for the next autosave")
 	}
 	if got := descriptions(m.todos); len(got) != 1 || got[0] != "b" {
 		t.Fatalf("after redo, todos = %v, want [b]", got)

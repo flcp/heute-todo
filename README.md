@@ -28,8 +28,8 @@ heute                   # open your todo file (the saved path, or todo.txt)
 heute --set-path path.txt   # set and remember the todo file to open
 ```
 
-Autosaves changes on every edit. The file path, sort mode,
-visibility, and theme persist to `<os-config-dir>/heute/config.json`.
+Autosaves changed todos every five seconds. Additionally it saves pending changes on
+quitting. The file path, sort mode, visibility, and theme persist to `<os-config-dir>/heute/config.json`.
 
 ## Keybindings
 
@@ -49,6 +49,7 @@ visibility, and theme persist to `<os-config-dir>/heute/config.json`.
 | `tab` / `shift+tab` | focus the project / context filter |
 | `/` | search tasks (see below) |
 | `q` | quit |
+| `ctrl+c` | save and quit (press again while waiting or after a failed save to force quit; pending changes may be lost) |
 
 In a filter box: `j`/`k` to move, `space` to toggle, `!` to isolate a single
 tag, `esc` to return to the list.

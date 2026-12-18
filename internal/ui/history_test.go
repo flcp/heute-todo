@@ -298,14 +298,15 @@ func TestHistorySessionAndSaveCallbacks(t *testing.T) {
 	if err != nil || len(files) != 0 {
 		t.Fatalf("recording history wrote files: %v, %v", files, err)
 	}
-	if cmd == nil {
-		t.Fatal("add should autosave")
+	if cmd != nil {
+		t.Fatal("add should wait for the periodic autosave")
 	}
-	msg := cmd()
-	if saved := msg.(savedMsg); saved.err != nil {
+	var saved savedMsg
+	m, saved = saveOnTick(t, m)
+	if saved.err != nil {
 		t.Fatal(saved.err)
 	}
-	m = step(step(m, msg), msg)
+	m = step(m, saved)
 	checkHistory(t, m, []string{"Add \"Buy milk\""})
 	files, err = os.ReadDir(dir)
 	if err != nil || len(files) != 1 || files[0].Name() != "todo.txt" {
@@ -332,9 +333,8 @@ func TestHistorySaveFailureKeepsAppliedChange(t *testing.T) {
 	}
 	m := filterModel("Buy milk")
 	m.path = filepath.Join(blocked, "todo.txt")
-	next, cmd := m.Update(key("9"))
-	m = next.(Model)
-	m = step(m, cmd())
+	m = step(m, key("9"))
+	m, _ = saveOnTick(t, m)
 	checkHistory(t, m, []string{"Edit \"Buy milk\": Priority"})
 	if m.err == nil || m.todos[0].Priority != digitToPriority(9) {
 		t.Fatal("save failure should preserve the applied change and report the error")

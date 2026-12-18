@@ -66,7 +66,7 @@ func main() {
 	}
 	model = model.WithConfig(cfg)
 
-	if _, err := tea.NewProgram(model, tea.WithAltScreen()).Run(); err != nil {
+	if _, err := tea.NewProgram(model, tea.WithAltScreen(), tea.WithFilter(ui.FilterQuit)).Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "heute: %v\n", err)
 		os.Exit(1)
 	}

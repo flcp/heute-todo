@@ -55,6 +55,10 @@ func (m Model) View() string {
 func (m Model) renderCommandLine() string {
 	var modeContent string
 	switch {
+	case m.autosave.forceQuit:
+		modeContent = m.styles.Delete.Render("Exiting immediately…")
+	case m.autosave.quitting || m.autosave.quitAttempted:
+		modeContent = m.styles.Insert.Render("Exiting…") + "  " + m.helpItem("^c", "force quit")
 	case m.filter.focus != focusList:
 		dim := "projects"
 		if m.filter.focus == focusContexts {
