@@ -64,3 +64,15 @@ So `write boss` matches `write email to boss`.
 ```sh
 go run ./cmd/heute
 ```
+
+## Release
+
+Push a tag like `v1.2.3` to trigger the release pipeline:
+
+```sh
+git tag v1.2.3 && git push origin v1.2.3
+```
+
+It cross-compiles the binaries and opens a draft release with auto-generated
+notes. Review and publish it from the
+[GitHub Releases page](https://github.com/flcp/heute-todo/releases).
