@@ -51,7 +51,8 @@ type Model struct {
 
 	styles Styles // active theme's rendered styles
 
-	undo undoState // undo/redo history of the todo list
+	undo    undoState      // undo/redo history of the todo list
+	history []historyEntry // recent actions for this session, newest first
 
 	err error // last autosave error, shown in the footer
 }
@@ -61,8 +62,14 @@ type Model struct {
 // fresh change clears redo, so forward history is severed once you edit after
 // undoing.
 type undoState struct {
-	undoStack [][]todotxt.Todo
-	redoStack [][]todotxt.Todo
+	undoStack []undoSnapshot
+	redoStack []undoSnapshot
+}
+
+// undoSnapshot pairs a todo state with the action that changes it.
+type undoSnapshot struct {
+	todos   []todotxt.Todo
+	entries []historyEntry
 }
 
 // normalState holds state used while navigating in normal mode.

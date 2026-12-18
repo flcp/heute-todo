@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/flcp/heute-todo/internal/todotxt"
 )
@@ -22,6 +23,7 @@ func (m Model) View() string {
 	// long list scrolls internally instead of pushing them off screen. A zero or
 	// unknown height disables the cap and renders every row.
 	maxRows := 0
+	headerGap := "\n\n"
 	if m.height > 0 {
 		reserved := lipgloss.Height(header) + lipgloss.Height(cmd) + 2
 		if m.err != nil {
@@ -29,10 +31,11 @@ func (m Model) View() string {
 		}
 		if maxRows = m.height - reserved; maxRows < 1 {
 			maxRows = 1
+			headerGap = "\n"
 		}
 	}
 
-	top := header + "\n\n" + m.renderBody(maxRows)
+	top := header + headerGap + m.renderBody(maxRows)
 	if m.err != nil {
 		top += "\n\n" + m.styles.Err.Render(fmt.Sprintf("save failed: %v", m.err))
 	}
@@ -41,9 +44,8 @@ func (m Model) View() string {
 	// and the content above when we know the terminal height.
 	gap := "\n\n"
 	if m.height > 0 {
-		if n := m.height - lipgloss.Height(top) - lipgloss.Height(cmd) + 1; n > 2 {
-			gap = strings.Repeat("\n", n)
-		}
+		n := m.height - lipgloss.Height(top) - lipgloss.Height(cmd) + 1
+		gap = strings.Repeat("\n", max(1, n))
 	}
 	return top + gap + cmd
 }
@@ -274,7 +276,7 @@ func formatDue(due string, now time.Time) string {
 }
 
 // renderBody lays out the main area as two equal halves separated by a vertical
-// rule: the todo list on the left and an info panel on the right. When maxRows
+// rule: the todo list on the left and details on the right. When maxRows
 // is positive the list is windowed to that many rows, scrolled to keep the
 // selected task visible; maxRows <= 0 renders every task.
 func (m Model) renderBody(maxRows int) string {
@@ -313,14 +315,10 @@ func (m Model) renderBody(maxRows int) string {
 	}
 
 	todosPanel := m.styles.TodoPanel.Width(leftW)
-	sidePanel := m.styles.SidePanel.Width(rightW)
 
 	left := todosPanel.Render(list.String())
-	right := sidePanel.Render(m.renderDetail())
+	right := m.styles.SidePanel.Width(rightW).Render(m.renderDetail())
 	if maxRows > 0 {
-		// Drop detail lines from the bottom (after wrapping) so the panel can
-		// never outgrow the available height; in the extreme only the title
-		// survives, keeping the header on screen.
 		right = clampLines(right, maxRows)
 	}
 
@@ -349,8 +347,8 @@ func clampLines(s string, max int) string {
 	return strings.Join(lines[:max], "\n")
 }
 
-// renderHeader lays out the top bar: the ASCII art logo on the left and the
-// open-task count on the right, with empty space between them.
+// renderHeader lays out the logo, project/context filters, history, and view
+// settings in a single row of equally tall boxes.
 func (m Model) renderHeader() string {
 	width := m.width
 	if width <= 0 {
@@ -369,27 +367,37 @@ func (m Model) renderHeader() string {
 	}
 	status := m.renderStatusBox(contentH)
 
-	// Stretch the two filter boxes to fill the space between the logo and the
-	// status box, split evenly. A box's total width is its text width (innerW)
-	// plus 2 padding + 2 border columns.
-	avail := width - lipgloss.Width(left) - lipgloss.Width(status)
-	innerW := avail/2 - 4
-	if innerW < 6 {
-		innerW = 6
+	// Use the compact name when the full logo would leave too little room for
+	// history. Each filter needs at least six text columns at normal widths.
+	const minFilterW = 10
+	const minHistoryW = 32
+	if width < lipgloss.Width(left)+lipgloss.Width(status)+2*minFilterW+minHistoryW {
+		left = m.styles.HeaderName.Height(contentH).Render("heute")
 	}
+
+	// History gets roughly half the remaining space, up to fifty text columns.
+	// The rest is shared by the filters. Allow narrower filters on small screens.
+	avail := width - lipgloss.Width(left) - lipgloss.Width(status)
+	historyW := min(54, max(minHistoryW, avail/2))
+	historyW = max(5, min(historyW, avail-10))
+	filterW := (avail - historyW) / 2
+	projectW := max(1, filterW-4)
+	contextW := max(1, avail-historyW-filterW-4)
 	projBox := m.renderFilterBox("projects", m.projectKeys(), m.filter.projectCursor,
-		m.filter.offProjects, m.filter.focus == focusProjects, contentH, innerW)
+		m.filter.offProjects, m.filter.focus == focusProjects, contentH, projectW)
 	ctxBox := m.renderFilterBox("contexts", m.contextKeys(), m.filter.contextCursor,
-		m.filter.offContexts, m.filter.focus == focusContexts, contentH, innerW)
+		m.filter.offContexts, m.filter.focus == focusContexts, contentH, contextW)
+	historyBox := m.styles.FilterBox.Width(historyW - 2).Height(contentH).
+		Render(m.renderHistory(contentH, historyW-4))
 
 	// Any rounding remainder becomes a thin gap before the right-aligned status box.
-	used := lipgloss.Width(left) + lipgloss.Width(projBox) + lipgloss.Width(ctxBox) + lipgloss.Width(status)
+	used := lipgloss.Width(left) + lipgloss.Width(projBox) + lipgloss.Width(ctxBox) + lipgloss.Width(historyBox) + lipgloss.Width(status)
 	gapW := width - used
 	if gapW < 0 {
 		gapW = 0
 	}
 
-	return lipgloss.JoinHorizontal(lipgloss.Top, left, projBox, ctxBox, strings.Repeat(" ", gapW), status)
+	return lipgloss.JoinHorizontal(lipgloss.Top, left, projBox, ctxBox, historyBox, strings.Repeat(" ", gapW), status)
 }
 
 // renderStatusBox renders the top-right settings panel (matched to the header
@@ -433,16 +441,13 @@ func (m Model) renderStatusBox(contentH int) string {
 // given text width; when focused it gets an accent border and its cursor row is
 // highlighted. Rows scroll to keep the cursor visible when they exceed contentH.
 func (m Model) renderFilterBox(title string, keys []string, cursor int, off map[string]bool, focused bool, contentH, width int) string {
-	innerW := width
-	if innerW < 6 {
-		innerW = 6
-	}
+	innerW := max(1, width)
 
 	visible := contentH - 1 // the title takes one line
 	start, end := scrollWindow(cursor, len(keys), visible)
 
 	var b strings.Builder
-	b.WriteString(m.styles.FilterTitle.Render(truncateRight(title, innerW)))
+	b.WriteString(m.styles.FilterTitle.Render(ansi.Truncate(title, innerW, "…")))
 	for i := start; i < end; i++ {
 		b.WriteByte('\n')
 		selected := !off[keys[i]]
@@ -454,13 +459,13 @@ func (m Model) renderFilterBox(title string, keys []string, cursor int, off map[
 			if selected {
 				mark = filterMarkOn
 			}
-			b.WriteString(m.styles.Selected.Width(innerW).Render(truncateRight(mark+" "+label, innerW)))
+			b.WriteString(m.styles.Selected.Width(innerW).Render(ansi.Truncate(mark+" "+label, innerW, "…")))
 		} else {
 			mark := m.styles.FilterMarkOff.Render(filterMarkOff)
 			if selected {
 				mark = m.styles.FilterMarkOn.Render(filterMarkOn)
 			}
-			content := mark + " " + truncateRight(label, innerW-2)
+			content := ansi.Truncate(mark+" "+label, innerW, "…")
 			b.WriteString(lipgloss.NewStyle().Width(innerW).Render(content))
 		}
 	}

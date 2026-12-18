@@ -84,49 +84,49 @@ func (m Model) updateNormalMode(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd := m.enterAddMode(false)
 		return m, cmd
 	case "i", "I":
-		if len(m.todos) == 0 {
+		if m.visibleCount() == 0 {
 			return m, nil
 		}
 		cmd := m.enterEditMode()
 		return m, cmd
 	case "enter":
-		if len(m.todos) == 0 {
+		if m.visibleCount() == 0 {
 			return m, nil
 		}
 		cmd := m.enterEditMode()
 		return m, cmd
 	case "a":
-		if len(m.todos) == 0 {
+		if m.visibleCount() == 0 {
 			return m, nil
 		}
 		cmd := m.enterEditModeAtTitleEnd()
 		return m, cmd
 	case " ":
-		if len(m.todos) == 0 {
+		if m.visibleCount() == 0 {
 			return m, nil
 		}
 		cmd := m.toggleDone()
 		return m, cmd
 	case "J":
-		if len(m.todos) > 0 && m.sort == sortFree {
+		if m.visibleCount() > 0 && m.sort == sortFree {
 			cmd := m.moveSelected(1)
 			return m, cmd
 		}
-		if len(m.todos) > 0 && m.sort == sortPriority {
+		if m.visibleCount() > 0 && m.sort == sortPriority {
 			cmd := m.adjustPriority(1)
 			return m, cmd
 		}
 	case "K":
-		if len(m.todos) > 0 && m.sort == sortFree {
+		if m.visibleCount() > 0 && m.sort == sortFree {
 			cmd := m.moveSelected(-1)
 			return m, cmd
 		}
-		if len(m.todos) > 0 && m.sort == sortPriority {
+		if m.visibleCount() > 0 && m.sort == sortPriority {
 			cmd := m.adjustPriority(-1)
 			return m, cmd
 		}
 	case "d":
-		if len(m.todos) > 0 {
+		if m.visibleCount() > 0 {
 			m.normalState.pendingDelete = true
 		}
 		return m, nil
@@ -143,7 +143,7 @@ func (m Model) updateNormalMode(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.saveConfigCmd()
 	case "0", "1", "2", "3", "4", "5", "6", "7", "8", "9":
-		if len(m.todos) == 0 {
+		if m.visibleCount() == 0 {
 			return m, nil
 		}
 		cmd := m.setPriority(digitToPriority(int(key.String()[0] - '0')))
@@ -158,10 +158,12 @@ func (m Model) updateInsertMode(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case tea.KeyCtrlC:
 			return m, tea.Quit
 		case tea.KeyEnter:
-			m.commit()
+			changed := m.commit()
 			m.exitInsert()
-			cmd := m.saveCmd()
-			return m, cmd
+			if changed {
+				return m, m.saveCmd()
+			}
+			return m, nil
 		case tea.KeyEsc:
 			m.exitInsert()
 			return m, nil
@@ -463,7 +465,11 @@ func (m *Model) moveSelected(delta int) tea.Cmd {
 		return nil
 	}
 	i, j := indices[from], indices[to]
-	m.recordUndo()
+	if m.todos[i].String() == m.todos[j].String() {
+		m.normalState.cursorPosition = to
+		return nil
+	}
+	m.recordUndo([]historyEntry{newHistoryEntry("Edit", m.todos[i], "Order")})
 	m.todos[i], m.todos[j] = m.todos[j], m.todos[i]
 	m.normalState.cursorPosition = to
 	return m.saveCmd()
@@ -516,7 +522,10 @@ func (m *Model) enterEditModeAtTitleEnd() tea.Cmd {
 // it after any re-sort, and persists.
 func (m *Model) setPriority(p byte) tea.Cmd {
 	i := m.cursorSourceIndex()
-	m.recordUndo()
+	if m.todos[i].Priority == p {
+		return nil
+	}
+	m.recordUndo([]historyEntry{newHistoryEntry("Edit", m.todos[i], "Priority")})
 	m.todos[i].Priority = p
 	m.normalState.cursorPosition = m.displayIndexOf(i)
 	return m.saveCmd()
@@ -551,7 +560,7 @@ func (m *Model) adjustPriority(delta int) tea.Cmd {
 // completion date) and persists the change.
 func (m *Model) toggleDone() tea.Cmd {
 	i := m.cursorSourceIndex()
-	m.recordUndo()
+	m.recordUndo([]historyEntry{newHistoryEntry("Edit", m.todos[i], "Status")})
 	m.todos[i] = m.todos[i].Toggled(time.Now())
 	m.normalState.cursorPosition = m.displayIndexOf(i)
 	return m.saveCmd()
@@ -562,7 +571,7 @@ func (m *Model) toggleDone() tea.Cmd {
 func (m *Model) deleteSelected() tea.Cmd {
 	m.normalState.pendingDelete = false
 	i := m.cursorSourceIndex()
-	m.recordUndo()
+	m.recordUndo([]historyEntry{newHistoryEntry("Delete", m.todos[i], "")})
 	m.todos = append(m.todos[:i], m.todos[i+1:]...)
 	if last := m.visibleCount() - 1; m.normalState.cursorPosition > last {
 		m.normalState.cursorPosition = last
@@ -573,17 +582,16 @@ func (m *Model) deleteSelected() tea.Cmd {
 	return m.saveCmd()
 }
 
-// commit applies the input text as a new or edited todo. Blank input is ignored.
-func (m *Model) commit() {
+// commit applies the input text as a new or edited todo and reports whether
+// anything changed. Blank input and unchanged edits are ignored.
+func (m *Model) commit() bool {
 	// Drop an unfilled scaffold (e.g. a trailing "due:") left on the current
 	// field so it never persists.
 	value := stripEmptyField(m.editState.input.Value(), m.editState.field)
 	newTodo, ok := todotxt.Parse(value)
 	if !ok {
-		return
+		return false
 	}
-
-	m.recordUndo()
 
 	var index int
 	if m.editState.isAddingItem {
@@ -598,17 +606,23 @@ func (m *Model) commit() {
 			now := time.Now()
 			newTodo.CreatedAt = &now
 		}
+		m.recordUndo([]historyEntry{newHistoryEntry("Add", newTodo, "")})
 		m.todos = append(m.todos, todotxt.Todo{})
 		copy(m.todos[index+1:], m.todos[index:])
 	} else {
-		if len(m.todos) == 0 {
-			return
+		if m.visibleCount() == 0 {
+			return false
 		}
 		index = m.cursorSourceIndex()
+		if m.todos[index].String() == newTodo.String() {
+			return false
+		}
+		m.recordUndo(editHistory(m.todos[index], newTodo))
 	}
 
 	m.todos[index] = newTodo
 	m.normalState.cursorPosition = m.displayIndexOf(index)
+	return true
 }
 
 // exitInsert returns to normal mode and clears the input.
@@ -628,12 +642,12 @@ func (m Model) snapshotTodos() []todotxt.Todo {
 	return snap
 }
 
-// recordUndo pushes the current todo state onto the undo stack and clears the
-// redo stack. Call it just before applying a mutation; clearing redo severs any
-// forward history once a fresh change is made after undoing.
-func (m *Model) recordUndo() {
-	m.undo.undoStack = append(m.undo.undoStack, m.snapshotTodos())
+// recordUndo captures the current state and action just before a mutation. A
+// fresh change clears redo and appends its entries to the session history.
+func (m *Model) recordUndo(entries []historyEntry) {
+	m.undo.undoStack = append(m.undo.undoStack, undoSnapshot{m.snapshotTodos(), entries})
 	m.undo.redoStack = nil
+	m.recordHistory(entries, "")
 }
 
 // undoChange restores the most recent pre-change state, moving the current state
@@ -644,9 +658,11 @@ func (m *Model) undoChange() tea.Cmd {
 	if last < 0 {
 		return nil
 	}
-	m.undo.redoStack = append(m.undo.redoStack, m.snapshotTodos())
-	m.todos = m.undo.undoStack[last]
+	snapshot := m.undo.undoStack[last]
+	m.undo.redoStack = append(m.undo.redoStack, undoSnapshot{m.snapshotTodos(), snapshot.entries})
+	m.todos = snapshot.todos
 	m.undo.undoStack = m.undo.undoStack[:last]
+	m.recordHistory(snapshot.entries, "Undo ")
 	m.clampCursor()
 	return m.saveCmd()
 }
@@ -658,9 +674,11 @@ func (m *Model) redoChange() tea.Cmd {
 	if last < 0 {
 		return nil
 	}
-	m.undo.undoStack = append(m.undo.undoStack, m.snapshotTodos())
-	m.todos = m.undo.redoStack[last]
+	snapshot := m.undo.redoStack[last]
+	m.undo.undoStack = append(m.undo.undoStack, undoSnapshot{m.snapshotTodos(), snapshot.entries})
+	m.todos = snapshot.todos
 	m.undo.redoStack = m.undo.redoStack[:last]
+	m.recordHistory(snapshot.entries, "Redo ")
 	m.clampCursor()
 	return m.saveCmd()
 }
